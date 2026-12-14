@@ -771,7 +771,10 @@ def _build_service_command(
         # of a prefill/decode pair try to coordinate through the same rank 0.
         head = None
         if service.node_pool is not None and offsets is not None:
-            head = _pool_head(offsets[service.node_pool][0])
+            # The worker's bash -lc inherits the pool's exported host list, not
+            # the batch shell's gym_nodes array. Keep only the first hostname.
+            hosts = pool_nodes_var(service.node_pool)
+            head = f'"${{{hosts}%%,*}}"'
         return _build_vllm_ray_command(service, total_nodes, head)
     return _BUILDERS[type(service)](service)
 

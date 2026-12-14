@@ -2475,12 +2475,33 @@ def test_the_kv_transfer_settings_come_from_the_pd_service(tmp_path):
         assert '"kv_load_failure_policy":"recompute"' in _step(script, tier)
 
 
-def test_each_tier_coordinates_on_its_own_head(tmp_path):
-    # Pointing both tiers at the allocation's head node would make prefill rank 0 and
-    # decode rank 0 try to coordinate through the same address and port.
+@pytest.mark.parametrize(("tier", "head", "port"), [("prefill", "node0", "13345"), ("decode", "node4", "13346")])
+@pytest.mark.parametrize("node_id", [0, 2])
+def test_each_tier_coordinates_on_its_own_head(tmp_path, tier, head, port, node_id):
     script = _pd_script(tmp_path)
-    assert "--data-parallel-address ${gym_nodes[0]} --data-parallel-rpc-port 13345" in _step(script, "policy-prefill")
-    assert "--data-parallel-address ${gym_nodes[4]} --data-parallel-rpc-port 13346" in _step(script, "policy-decode")
+    # Run the actual pool exports and tier shells. Stand in for Slurm and print
+    # vLLM's arguments: the parent array is not inherited by the worker shell.
+    step = _step(script, f"policy-{tier}").replace("vllm serve", 'printf "%s\\n"')
+    commands = [
+        "gym_nodes=(node{0..9})",
+        *(line for line in script.splitlines() if line.startswith("export GYM_POOL_")),
+        'srun() { while [[ "$1" == --* ]]; do shift; done; "$@"; }',
+        f"export SLURM_NODEID={node_id}",
+        step,
+        'wait "$!"',
+    ]
+    argv = subprocess.run(
+        ["bash", "-c", "\n".join(commands)], capture_output=True, text=True, check=True
+    ).stdout.splitlines()
+
+    assert argv[argv.index("--data-parallel-address") + 1] == head
+    assert argv[argv.index("--data-parallel-rpc-port") + 1] == port
+    if node_id:
+        assert "--headless" in argv
+        assert argv[argv.index("--data-parallel-start-rank") + 1] == str(node_id)
+    else:
+        assert "--headless" not in argv
+        assert "--data-parallel-start-rank" not in argv
 
 
 def test_the_tiers_take_separate_node_ranges(tmp_path):
