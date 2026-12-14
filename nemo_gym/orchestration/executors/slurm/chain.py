@@ -436,7 +436,7 @@ class ChainRecovery:
                 raise RuntimeError(
                     "saved submission config changed while collecting recovery evidence; collect it again"
                 )
-            if collected.managed_store:
+            if collected.managed_store or isinstance(conn, LocalConnection):
                 if isinstance(conn, LocalConnection):
                     collected = select_managed_evidence(collected, job_dir)
                 else:

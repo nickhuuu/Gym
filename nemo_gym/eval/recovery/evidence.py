@@ -458,6 +458,19 @@ def trial_items(value, key, fields):
         return None
     return [{k: item[k] for k in fields if k in item} if isinstance(item, dict) else None
             for item in value[key]]
+def trial_request(call):
+    request, ref = call.get("request"), call.get("payload_ref")
+    referenced = request is None and isinstance(ref, dict)
+    facts = {"input_items": trial_items(request, "input", ("type", "call_id")), "request_referenced": referenced}
+    # Only the installed reader can load the saved capture directory and decode delta captures. Forward the
+    # minimum locator, never an arbitrary reference object, request, or path from the row.
+    if referenced and source_snapshot.get("rollouts_resolved_config.yaml"):
+        name, index, call_id = ref.get("capture_file"), ref.get("call_index"), call.get("model_call_id")
+        if (isinstance(name, str) and re.fullmatch(r"[a-zA-Z0-9_.-]+\.capture\.jsonl", name)
+                and type(index) is int and index >= 0 and isinstance(call_id, str) and call_id
+                and ref.get("model_call_id") == call_id):
+            facts["payload_ref"] = {"capture_file": name, "call_index": index, "model_call_id": call_id}
+    return facts
 # Parsed sources whose parsed bytes differ from the opening snapshot: like a changed closing snapshot, unstable.
 changed_while_reading = set()
 # Artifacts that exist but cannot be read, relative to the job dir: recorded as unknown, never a crash.
@@ -510,6 +523,7 @@ def kept_paths():
         "model_call_id started_at status_code upstream_status_code local_status_code error_category")
     add("ng_trajectory model_calls response output", "type role status call_id name")
     add("ng_trajectory model_calls request input", "type call_id")
+    add("ng_trajectory model_calls payload_ref", "capture_file model_call_id")
     for call in ("model_calls", "model_calls response_metadata"):
         base = "ng_trajectory " + call
         add(base, "response_id status_code response_status error_category upstream_status_code local_response_reason "
@@ -868,10 +882,7 @@ def rows(name, skip=0):
                                             if isinstance(item, dict) else None for item in trajectory.get("verifier_invocations")] if isinstance(trajectory.get("verifier_invocations"), list) else None,
                     "model_calls": [{"model_call_id": item.get("model_call_id"), "started_at": finite(item.get("started_at")), "response_metadata": trial_metadata(item.get("response_metadata")), "repetition_stop": repetition_stop(item),
                                      "output_items": trial_items(item.get("response"), "output", ("type", "role", "status", "call_id", "name")),
-                                     "input_items": trial_items(item.get("request"), "input", ("type", "call_id")),
-                                     # A request the row only names (model_call_payloads reference or none) stays in
-                                     # the capture: its input items are unknown here, not missing.
-                                     "request_referenced": item.get("request") is None and isinstance(item.get("payload_ref"), dict)}
+                                     **trial_request(item)}
                                     if isinstance(item, dict) else None for item in trajectory.get("model_calls")] if isinstance(trajectory.get("model_calls"), list) else None,
                     "turns": [({k: item.get(k) for k in ("invocation_id", "task_id", "rollout_id", "turn_no", "step_count")} | {"model_calls": trial_refs(item.get("model_calls"))}) if isinstance(item, dict) else None for item in trajectory.get("turns")] if isinstance(trajectory.get("turns"), list) else None,
                     "tool_calls": [{k: item.get(k) for k in ("invocation_id", "tool_call_id", "tool_name", "status", "error_type")}
@@ -1551,21 +1562,70 @@ def _managed_trial_metadata(
 STORE_SKIP_KEYS = frozenset({"ng_trajectory", "ng_agent_observations"})
 
 
+def _resolve_trial_requests(results: list[dict], artifacts: Path) -> list[dict]:
+    """Project referenced inputs one selected trial at a time, leaving unavailable requests marked as such."""
+    capture_dirs = None
+
+    def resolve(calls: list, refs: list[dict]) -> list:
+        nonlocal capture_dirs
+        from nemo_gym.rollouts.model_calls import read_referenced_requests
+        from nemo_gym.trajectory.row_media import row_media_dirs
+
+        if capture_dirs is None:
+            capture_dirs, _ = row_media_dirs(artifacts / "rollouts.jsonl")
+        # The reader keys by file and index. Never join a request to two different call identities.
+        identities: dict[tuple[str, int], set[str]] = {}
+        for ref in refs:
+            identities.setdefault((ref["capture_file"], ref["call_index"]), set()).add(ref["model_call_id"])
+        requests = read_referenced_requests(capture_dirs, refs)
+        projected = []
+        for call in calls:
+            if not isinstance(call, dict) or "payload_ref" not in call:
+                projected.append(call)
+                continue
+            fact = dict(call)
+            ref = fact.pop("payload_ref")
+            key = (ref["capture_file"], ref["call_index"])
+            request = requests.get(key) if len(identities[key]) == 1 else None
+            items = request.get("input") if isinstance(request, dict) else None
+            if isinstance(items, list):
+                fact["input_items"] = [
+                    {k: item[k] for k in ("type", "call_id") if k in item} if isinstance(item, dict) else None
+                    for item in items
+                ]
+                fact["request_referenced"] = False
+            projected.append(fact)
+        return projected
+
+    restored = []
+    for row in results:
+        observed = row.get("ng_trial_observations")
+        calls = observed.get("model_calls") if isinstance(observed, dict) else None
+        if isinstance(calls, list):
+            refs = [call["payload_ref"] for call in calls if isinstance(call, dict) and "payload_ref" in call]
+            if refs:
+                row = row | {"ng_trial_observations": observed | {"model_calls": resolve(calls, refs)}}
+        restored.append(row)
+    return restored
+
+
 def select_managed_evidence(collected: CollectedEvidence, job_dir: Path) -> CollectedEvidence:
     """Read locally accessible Store history in this installed Gym process; never copy its selection rules.
 
     The plain remote collector remains dependency-free. Call only on the same host as the installed caller,
     after collection. Both snapshots must include the manifest and journal and remain byte-identical.
     """
+    artifacts = job_dir / "artifacts"
     if not collected.managed_store:
-        return collected
+        if not collected.results:
+            return collected
+        return collected.model_copy(update={"results": _resolve_trial_requests(collected.results, artifacts)})
     try:
         from contextlib import redirect_stdout
         from io import StringIO
 
         from nemo_gym.rollouts import RolloutStore, logical_rollout_id
 
-        artifacts = job_dir / "artifacts"
         names = (
             "rollouts.jsonl",
             "rollouts_failures.jsonl",
@@ -1646,6 +1706,7 @@ def select_managed_evidence(collected: CollectedEvidence, job_dir: Path) -> Coll
         results, checkpoint_enabled = _managed_trial_metadata(
             artifacts, collected.source_digests, collected.quality, results, store
         )
+        results = _resolve_trial_requests(results, artifacts)
         if collected.source_digests != snapshot():
             raise ValueError("managed source changed during authoritative selection")
         return collected.model_copy(
