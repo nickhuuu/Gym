@@ -255,12 +255,44 @@ def _line_starts_with_call(fd: int, call: _WrittenCall) -> bool:
     return head.startswith(b"{") and orjson.dumps(call.model_call_id) in head
 
 
+@dataclass(frozen=True, slots=True, eq=False)
+class _DeltaHistory:
+    """An immutable link to a prefix of an earlier call, plus only this line's own items."""
+
+    shared: int
+    suffix: list[Any]
+    base: "_DeltaHistory | None" = None
+
+    def __len__(self) -> int:
+        return self.shared + len(self.suffix)
+
+    def extend(self, shared: int, suffix: list[Any]) -> "_DeltaHistory":
+        # A branch may cut inside an older suffix. Skip links that contribute no items after the cut.
+        base: _DeltaHistory | None = self
+        while base is not None and shared <= base.shared:
+            base = base.base
+        if not suffix and base is not None and shared == len(base):
+            return base
+        return _DeltaHistory(shared, suffix, base)
+
+    def materialize(self) -> list[Any]:
+        # Fill backwards, without recursion or constructing a full list at every intermediate link.
+        end = len(self)
+        items: list[Any] = [None] * end
+        link: _DeltaHistory | None = self
+        while link is not None:
+            items[link.shared : end] = link.suffix[: end - link.shared]
+            end = link.shared
+            link = link.base
+        return items
+
+
 class CaptureReader:
     """Rebuilds the exchanges of one rollout's capture file, line by line in file order.
 
-    With ``payloads`` the reader returns full exchanges. It keeps each delta line's rebuilt request so later lines
-    can extend it, shares the prefix items of a full-format line with the earlier call it continues, and reads each
-    blob once. Without ``payloads`` it returns metadata views: the request keeps only its small fields (no history,
+    With ``payloads`` the reader returns full exchanges. It retains only the suffix and a prefix link per delta
+    history, shares the prefix items of a full-format line with the earlier call it continues, and reads each blob
+    once. Without ``payloads`` it returns metadata views: the request keeps only its small fields (no history,
     tools or instructions) and ``request_raw`` is dropped, so nothing grows with the conversation.
     """
 
@@ -301,25 +333,37 @@ class CaptureReader:
             _set_path(line, path, self._blob(digest))
         if not self._payloads:
             return _metadata_view(line, drop={key, *inherited})
+        history = None
         if base_id is not None:
             base = self._requests.get(base_id) if isinstance(base_id, str) else None
             if base is None:
                 raise CaptureDecodeError(f"base call {base_id!r} is not an earlier readable line of this capture")
             shared = spec.get("shared_prefix")
             base_items = base.get(key)
-            if not isinstance(base_items, list) or type(shared) is not int or not 0 <= shared <= len(base_items):
+            if (
+                not isinstance(base_items, _DeltaHistory)
+                or type(shared) is not int
+                or not 0 <= shared <= len(base_items)
+            ):
                 raise CaptureDecodeError("shared_prefix does not fit the base call's history")
             if not isinstance(request.get(key), list):
                 raise CaptureDecodeError("a delta line's history must be a list")
-            request[key] = base_items[:shared] + request[key]
+            history = base_items.extend(shared, request[key])
             for name in inherited:
                 if name not in base:
                     raise CaptureDecodeError(f"inherited field {name!r} is not on the base call")
-                request[name] = base[name]
+                if name == key:
+                    history = base_items
+                else:
+                    request[name] = base[name]
+            request[key] = history.materialize()
         model_call_id = line.get("model_call_id")
         if isinstance(request, dict) and isinstance(model_call_id, str):
             # A copy, so a caller replacing a field of the returned request cannot change what later lines extend.
-            self._requests[model_call_id] = dict(request)
+            saved = dict(request)
+            if key is not None:
+                saved[key] = history if history is not None else _DeltaHistory(0, request[key])
+            self._requests[model_call_id] = saved
         return line
 
     def _full_line(self, line: dict[str, Any]) -> dict[str, Any]:

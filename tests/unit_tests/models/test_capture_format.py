@@ -7,6 +7,7 @@ import copy
 import gc
 import hashlib
 import os
+import sys
 import threading
 import time
 import tracemalloc
@@ -15,7 +16,7 @@ from pathlib import Path
 import orjson
 import pytest
 
-from nemo_gym.models.capture_format import BLOB_MIN_CHARS, CAPTURE_FORMAT_KEY
+from nemo_gym.models.capture_format import BLOB_MIN_CHARS, CAPTURE_FORMAT_KEY, DELTA_FORMAT_VERSION, CaptureReader
 from nemo_gym.models.model_call_capture import CaptureStore, ModelCallCaptureConfig, make_capture_store
 
 
@@ -526,6 +527,40 @@ def test_copy_full_writes_a_self_contained_full_format_file(tmp_path: Path) -> N
     store.copy_full("0-0", destination)
 
     assert [orjson.loads(line) for line in destination.read_bytes().splitlines()] == expected
+
+
+def _delta(call: str, suffix: list, base: str | None = None, shared: int = 0) -> dict:
+    spec = {"version": DELTA_FORMAT_VERSION}
+    if base is not None:
+        spec.update(base_model_call_id=base, history_key="input", shared_prefix=shared)
+    return {"model_call_id": call, "request": {"input": suffix}, CAPTURE_FORMAT_KEY: spec}
+
+
+@pytest.mark.parametrize("calls", [100, 200, 400])
+def test_delta_reader_retains_only_the_added_history_items(tmp_path: Path, calls: int) -> None:
+    """Count references held by the reader, not by a consumer storing the returned exchanges."""
+    reader = CaptureReader(tmp_path)
+    items = [{"type": "message", "content": str(i)} for i in range(calls)]
+
+    def references() -> int:
+        return sum(sys.getrefcount(item) for item in items)
+
+    before = references()
+    for i in range(calls):
+        call = _delta(str(i), [items[i]], str(i - 1) if i else None, i)
+        assert reader.decode(call)["request"]["input"] == items[: i + 1]
+    del call
+    assert references() - before == calls
+
+
+def test_delta_reader_truncates_inside_a_prefix_and_keeps_other_branches(tmp_path: Path) -> None:
+    reader = CaptureReader(tmp_path)
+    reader.decode(_delta("a", [1, 2, 3]))
+    reader.decode(_delta("b", [4, 5], "a", 3))
+    reader.decode(_delta("c", [6, 7], "b", 4))
+    assert reader.decode(_delta("d", [8], "c", 2))["request"]["input"] == [1, 2, 8]
+    assert reader.decode(_delta("e", [], "b", 5))["request"]["input"] == [1, 2, 3, 4, 5]
+    assert reader.decode(_delta("f", [9], "c", 5))["request"]["input"] == [1, 2, 3, 4, 6, 9]
 
 
 def test_reading_shares_history_items_so_memory_follows_unique_content(tmp_path: Path) -> None:
