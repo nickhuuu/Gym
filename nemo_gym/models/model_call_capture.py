@@ -1551,8 +1551,8 @@ class _CaptureMiddleware:
                 state["streaming"] = content_type.startswith(b"text/event-stream")
             elif message_type == "http.response.body":
                 chunk = message.get("body", b"") or b""
-                # Keepalive events open and hold a stream long before the first chunk of the answer.
-                if chunk and not is_keepalive_chunk(chunk) and state["ttft_ms"] is None:
+                # Only an event stream exposes the first answer chunk. A JSON body times the whole reply.
+                if state["streaming"] and state["ttft_ms"] is None and chunk and not is_keepalive_chunk(chunk):
                     state["ttft_ms"] = (time.perf_counter() - start) * 1000.0
                 state["body"].extend(chunk)  # buffered for both shapes; SSE is reassembled below
                 if state["streaming"] and chunk and not defer_response:

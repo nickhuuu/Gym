@@ -2368,7 +2368,7 @@ def test_a_handled_upstream_error_reply_names_its_failure():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("surface", ["responses", "chat/completions"])
+@pytest.mark.parametrize("surface", ["responses", "chat/completions", "messages"])
 async def test_capture_forwards_nonstreaming_body_before_app_returns(tmp_path, surface):
     from nemo_gym.models.model_call_capture import _CaptureMiddleware
 
@@ -2396,4 +2396,6 @@ async def test_capture_forwards_nonstreaming_body_before_app_returns(tmp_path, s
         send,
     )
     assert sent[-1] == response_body
-    assert len(store.read("plain-response")) == 1
+    [exchange] = store.read("plain-response")
+    assert exchange["latency_ms"] >= 0
+    assert exchange["latency_ttft_ms"] is None
