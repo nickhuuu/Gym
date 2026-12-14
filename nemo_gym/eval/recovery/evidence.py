@@ -467,8 +467,8 @@ def trial_request(call):
     if referenced and source_snapshot.get("rollouts_resolved_config.yaml"):
         name, index, call_id = ref.get("capture_file"), ref.get("call_index"), call.get("model_call_id")
         if (isinstance(name, str) and re.fullmatch(r"[a-zA-Z0-9_.-]+\.capture\.jsonl", name)
-                and type(index) is int and index >= 0 and isinstance(call_id, str) and call_id
-                and ref.get("model_call_id") == call_id):
+                and type(index) is int and index >= 0 and ref.get("model_call_id") == call_id
+                and (call_id is None or (isinstance(call_id, str) and call_id))):
             facts["payload_ref"] = {"capture_file": name, "call_index": index, "model_call_id": call_id}
     return facts
 # Parsed sources whose parsed bytes differ from the opening snapshot: like a changed closing snapshot, unstable.
@@ -1566,17 +1566,26 @@ def _resolve_trial_requests(results: list[dict], artifacts: Path) -> list[dict]:
     """Project referenced inputs one selected trial at a time, leaving unavailable requests marked as such."""
     capture_dirs = None
 
-    def resolve(calls: list, refs: list[dict]) -> list:
+    def resolve(row: dict, calls: list, refs: list[dict]) -> list:
         nonlocal capture_dirs
+        from nemo_gym.core.episode_context import maybe_rollout_id_from_run_body
         from nemo_gym.rollouts.model_calls import read_referenced_requests
         from nemo_gym.trajectory.row_media import row_media_dirs
 
         if capture_dirs is None:
             capture_dirs, _ = row_media_dirs(artifacts / "rollouts.jsonl")
         # The reader keys by file and index. Never join a request to two different call identities.
-        identities: dict[tuple[str, int], set[str]] = {}
+        identities: dict[tuple[str, int], set[str | None]] = {}
         for ref in refs:
             identities.setdefault((ref["capture_file"], ref["call_index"]), set()).add(ref["model_call_id"])
+        # A legacy capture has no call ID to disambiguate files across attempts or directories.
+        if any(ref["model_call_id"] is None for ref in refs):
+            try:
+                rollout_id = maybe_rollout_id_from_run_body(row)
+            except (TypeError, ValueError):
+                rollout_id = None
+            own_file = f"{rollout_id}.capture.jsonl" if rollout_id and len(capture_dirs) == 1 else None
+            refs = [ref for ref in refs if ref["model_call_id"] is not None or ref["capture_file"] == own_file]
         requests = read_referenced_requests(capture_dirs, refs)
         projected = []
         for call in calls:
@@ -1604,7 +1613,7 @@ def _resolve_trial_requests(results: list[dict], artifacts: Path) -> list[dict]:
         if isinstance(calls, list):
             refs = [call["payload_ref"] for call in calls if isinstance(call, dict) and "payload_ref" in call]
             if refs:
-                row = row | {"ng_trial_observations": observed | {"model_calls": resolve(calls, refs)}}
+                row = row | {"ng_trial_observations": observed | {"model_calls": resolve(row, calls, refs)}}
         restored.append(row)
     return restored
 

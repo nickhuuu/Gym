@@ -98,6 +98,26 @@ def test_referenced_inputs_match_inline_without_copying_the_conversation(tmp_pat
     assert collected.results[0]["ng_trial_observations"]["model_calls"][1]["input_items"] is None
 
 
+def test_legacy_locators_only_read_the_rows_own_capture(tmp_path) -> None:
+    store = CaptureStore(tmp_path / "captures")
+    for rollout in ("0-0", "0-0-a1"):
+        store.record(rollout, {"request": {"input": [{"type": "message", "content": "private"}]}})
+    locator = {"capture_file": "0-0.capture.jsonl", "call_index": 0}
+    calls = [
+        {"payload_ref": locator},
+        {"payload_ref": locator | {"capture_file": "0-0-a1.capture.jsonl"}},
+        {"payload_ref": locator | {"call_index": False}},
+        {"payload_ref": locator | {"model_call_id": ""}},
+        {"model_call_id": "c0", "payload_ref": REF | {"model_call_id": "other"}},
+    ]
+    selected = select_managed_evidence(_collect(tmp_path, calls, store.root), tmp_path)
+    legacy, *invalid = selected.results[0]["ng_trial_observations"]["model_calls"]
+    assert legacy["input_items"] == [{"type": "message"}] and not legacy["request_referenced"]
+    assert all(call["request_referenced"] and call["input_items"] is None for call in invalid)
+    assert "private" not in selected.model_dump_json()
+    assert all("payload_ref" not in call for call in [legacy, *invalid])
+
+
 def test_conflicting_call_ids_cannot_borrow_another_calls_input(tmp_path) -> None:
     store = CaptureStore(tmp_path / "captures")
     store.record("0-0", {"model_call_id": "c0", "request": {"input": [{"type": "message"}]}})
